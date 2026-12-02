@@ -18,23 +18,39 @@ Convert scanned PDFs, multi-column documents, images, and Office files into clea
 ## Quick Install
 
 ### Linux & macOS
+- Standard install:
+  
 ```bash
-curl -fsSL [https://raw.githubusercontent.com/HasanSufian/local-doc-parser-mcp/main/install.sh](https://raw.githubusercontent.com/HasanSufian/local-doc-parser-mcp/main/install.sh) | bash
+curl -fsSL https://raw.githubusercontent.com/HasanSufian/local-doc-parser-mcp/main/install.sh | bash
 ```
 
-To skip installing LibreOffice and ImageMagick (for example if already installed or only parsing PDFs):
+- To skip installing LibreOffice and ImageMagick (for example if already installed or only parsing PDFs):
+  
 ```bash
-curl -fsSL [https://raw.githubusercontent.com/HasanSufian/local-doc-parser-mcp/main/install.sh](https://raw.githubusercontent.com/HasanSufian/local-doc-parser-mcp/main/install.sh) | bash -s -- --no-system-deps
+curl -fsSL https://raw.githubusercontent.com/HasanSufian/local-doc-parser-mcp/main/install.sh | bash -s -- --no-system-deps
 ```
+
+- Run locally from your cloned folder:
+  
+```bash
+bash ./install.sh
+```
+
 
 ### Windows (PowerShell)
+- Standard install:
 ```PowerShell
-irm [https://raw.githubusercontent.com/HasanSufian/local-doc-parser-mcp/main/install.ps1](https://raw.githubusercontent.com/HasanSufian/local-doc-parser-mcp/main/install.ps1) | iex
+irm https://raw.githubusercontent.com/HasanSufian/local-doc-parser-mcp/main/install.ps1 | iex
 ```
 
-To skip installing LibreOffice and ImageMagick:
+- To skip installing LibreOffice and ImageMagick:
 ```PowerShell
-& ([scriptblock]::Create((irm [https://raw.githubusercontent.com/HasanSufian/local-doc-parser-mcp/main/install.ps1](https://raw.githubusercontent.com/HasanSufian/local-doc-parser-mcp/main/install.ps1)))) -NoSystemDeps
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/HasanSufian/local-doc-parser-mcp/main/install.ps1))) -NoSystemDeps
+```
+
+- Run locally from your cloned folder:
+```PowerShell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 
