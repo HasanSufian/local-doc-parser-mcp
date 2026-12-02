@@ -12,65 +12,80 @@ $ServerFile = Join-Path $AppDir "doc_parser_mcp.py"
 
 $TotalSteps = 4
 $CurrentStep = 0
+$CurrentAction = "Initialization"
+
+# Catch ANY terminating error anywhere in the script and print full details
+trap {
+  Write-Host ""
+  Write-Host "==========================================" -ForegroundColor Red
+  Write-Host "  INSTALL FAILED at Step $CurrentStep/$TotalSteps ($CurrentAction)" -ForegroundColor Red
+  Write-Host "  Reason : $($_.Exception.Message)" -ForegroundColor Red
+  if ($_.InvocationInfo -and $_.InvocationInfo.ScriptLineNumber) {
+    Write-Host "  Line   : $($_.InvocationInfo.ScriptLineNumber)" -ForegroundColor Red
+    Write-Host "  Code   : $($_.InvocationInfo.Line.Trim())" -ForegroundColor Yellow
+  }
+  Write-Host "==========================================" -ForegroundColor Red
+  exit 1
+}
 
 function Write-Step([string]$Message) {
   $script:CurrentStep++
+  $script:CurrentAction = $Message
   Write-Host ""
   Write-Host "[$script:CurrentStep/$TotalSteps] $Message" -ForegroundColor Cyan
 }
 
-function Invoke-WithHeartbeat([string]$Label, [scriptblock]$Action, [object[]]$ArgumentList = @()) {
-  $job = Start-Job -ScriptBlock $Action -ArgumentList $ArgumentList
-  $elapsed = 0
+function Invoke-NativeStep {
+  param(
+    [Parameter(Mandatory = $true)][string]$Label,
+    [Parameter(Mandatory = $true)][string]$FilePath,
+    [string[]]$Arguments = @(),
+    [int[]]$AllowedExitCodes = @(0)
+  )
 
+  $script:CurrentAction = $Label
+  Write-Host "  -> Running: $Label" -ForegroundColor Gray
+  Write-Host "     Command: $FilePath $($Arguments -join ' ')" -ForegroundColor DarkGray
+
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
   try {
-    while ($job.State -eq "Running") {
-      Start-Sleep -Seconds 5
-      $elapsed += 5
-      Write-Host "  ... $Label (${elapsed}s elapsed)" -ForegroundColor DarkGray
+    & $FilePath @Arguments 2>&1 | ForEach-Object {
+      if ($_ -is [System.Management.Automation.ErrorRecord]) {
+        Write-Host "     [stderr] $($_.ToString())" -ForegroundColor Yellow
+      }
+      else {
+        Write-Host "     $_"
+      }
     }
-
-    $output = Receive-Job -Job $job -Wait -ErrorAction SilentlyContinue
-    $reason = $job.ChildJobs[0].JobStateInfo.Reason
-
-    if ($job.State -eq "Failed") {
-      $detail = if ($reason) { $reason.Message } else { "Unknown background job error" }
-      throw "Failed during '$Label': $detail"
-    }
-
-    if ($output) {
-      $output | ForEach-Object { Write-Host "  $_" }
-    }
-    Write-Host "  [OK] $Label" -ForegroundColor Green
+    $code = $LASTEXITCODE
   }
   finally {
-    if ($job.State -eq "Running") {
-      Stop-Job -Job $job -ErrorAction SilentlyContinue
-    }
-    Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+    $ErrorActionPreference = $prevEap
   }
-}
 
-function Install-WingetPackage([string]$PackageId, [string]$FriendlyName) {
-  Write-Host "  Running winget for $FriendlyName ($PackageId)..."
-  Invoke-WithHeartbeat "winget install: $FriendlyName" {
-    param($id)
-    $wingetOut = & winget install --id $id -e --accept-source-agreements --accept-package-agreements 2>&1
-    $code = $LASTEXITCODE
-    $wingetOut | ForEach-Object { Write-Output $_ }
+  if ($AllowedExitCodes -notcontains $code) {
+    throw "'$Label' failed with exit code $code."
+  }
 
-    # 0 = success; -1978335189 (0x8A15002B) = no update / already installed
-    if ($code -ne 0 -and $code -ne -1978335189) {
-      throw "winget exited with code $code for $id"
-    }
-  } -ArgumentList @($PackageId)
+  Write-Host "  [OK] $Label (exit code: $code)" -ForegroundColor Green
 }
 
 function Find-PythonExecutable {
   if (Get-Command py -ErrorAction SilentlyContinue) {
-    $pyPath = & py -3 -c "import sys; print(sys.executable)" 2>$null
-    if ($pyPath -and (Test-Path $pyPath.Trim())) {
-      return $pyPath.Trim()
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+      $pyPath = & py -3 -c "import sys; print(sys.executable)" 2>$null
+    }
+    finally {
+      $ErrorActionPreference = $prevEap
+    }
+    if ($pyPath -and ($pyPath | Select-Object -First 1)) {
+      $candidate = ($pyPath | Select-Object -First 1).ToString().Trim()
+      if ($candidate -and (Test-Path $candidate)) {
+        return $candidate
+      }
     }
   }
 
@@ -116,84 +131,92 @@ function Test-ImageMagickInstalled {
   return $false
 }
 
-try {
-  New-Item -ItemType Directory -Force -Path $AppDir | Out-Null
+New-Item -ItemType Directory -Force -Path $AppDir | Out-Null
 
-  Write-Step "Checking system dependencies (Python, LibreOffice, ImageMagick)"
-  $BasePython = Find-PythonExecutable
-  $NeedLibreOffice = (-not $NoSystemDeps) -and (-not (Test-LibreOfficeInstalled))
-  $NeedImageMagick = (-not $NoSystemDeps) -and (-not (Test-ImageMagickInstalled))
+Write-Step "Checking system dependencies (Python, LibreOffice, ImageMagick)"
+$BasePython = Find-PythonExecutable
+$NeedLibreOffice = (-not $NoSystemDeps) -and (-not (Test-LibreOfficeInstalled))
+$NeedImageMagick = (-not $NoSystemDeps) -and (-not (Test-ImageMagickInstalled))
 
-  if ((-not $BasePython) -or $NeedLibreOffice -or $NeedImageMagick) {
-    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
-      throw "winget is required to auto-install missing dependencies. Install Python 3.10+, LibreOffice, and ImageMagick manually."
-    }
-
-    if (-not $BasePython) {
-      Install-WingetPackage -PackageId "Python.Python.3.12" -FriendlyName "Python 3.12"
-      $BasePython = Find-PythonExecutable
-    }
-    else {
-      Write-Host "  [OK] Python already found: $BasePython" -ForegroundColor Green
-    }
-
-    if ($NeedLibreOffice) {
-      Write-Host "  LibreOffice is ~300 MB and may take a few minutes..."
-      Install-WingetPackage -PackageId "TheDocumentFoundation.LibreOffice" -FriendlyName "LibreOffice"
-    }
-    elseif (-not $NoSystemDeps) {
-      Write-Host "  [OK] LibreOffice already installed." -ForegroundColor Green
-    }
-
-    if ($NeedImageMagick) {
-      Install-WingetPackage -PackageId "ImageMagick.ImageMagick" -FriendlyName "ImageMagick"
-    }
-    elseif (-not $NoSystemDeps) {
-      Write-Host "  [OK] ImageMagick already installed." -ForegroundColor Green
-    }
-  }
-  else {
-    Write-Host "  [OK] Required dependencies are already installed." -ForegroundColor Green
+if ((-not $BasePython) -or $NeedLibreOffice -or $NeedImageMagick) {
+  if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+    throw "winget was not found on this Windows system. Install Python 3.10+ manually or run with -NoSystemDeps."
   }
 
   if (-not $BasePython) {
-    throw "Could not locate Python after installation. Restart PowerShell and re-run."
+    Invoke-NativeStep -Label "Install Python 3.12 via winget" `
+      -FilePath "winget" `
+      -Arguments @("install", "--id", "Python.Python.3.12", "-e", "--accept-source-agreements", "--accept-package-agreements") `
+      -AllowedExitCodes @(0, -1978335189)
+    $BasePython = Find-PythonExecutable
   }
-  Write-Host "  Using Python: $BasePython"
-
-  Write-Step "Setting up virtual environment and installing LiteParse + MCP"
-  if (-not (Test-Path $VenvPython)) {
-    & $BasePython -m venv $VenvDir
+  else {
+    Write-Host "  [OK] Python already found: $BasePython" -ForegroundColor Green
   }
-  Invoke-WithHeartbeat "Upgrading pip and installing liteparse + mcp" {
-    param($py)
-    $pipOut = & $py -m pip install --upgrade pip liteparse mcp 2>&1
-    $code = $LASTEXITCODE
-    $pipOut | ForEach-Object { Write-Output $_ }
-    if ($code -ne 0) {
-      throw "pip install failed with exit code $code"
-    }
-  } -ArgumentList @($VenvPython)
 
-  Write-Step "Downloading OCRia-nano-1 model weights (~60-75 MB)"
-  if (-not (Test-Path $VenvLit)) {
-    throw "lit executable not found at $VenvLit after installing liteparse."
+  if ($NeedLibreOffice) {
+    Write-Host "  Note: LibreOffice is ~300 MB and may take a few minutes to download..." -ForegroundColor Yellow
+    Invoke-NativeStep -Label "Install LibreOffice via winget" `
+      -FilePath "winget" `
+      -Arguments @("install", "--id", "TheDocumentFoundation.LibreOffice", "-e", "--accept-source-agreements", "--accept-package-agreements") `
+      -AllowedExitCodes @(0, -1978335189)
   }
-  Invoke-WithHeartbeat "Pulling ocria-nano model" {
-    param($litExe)
-    $litOut = & $litExe models pull ocria-nano 2>&1
-    $code = $LASTEXITCODE
-    $litOut | ForEach-Object { Write-Output $_ }
-    if ($code -ne 0) {
-      throw "lit models pull failed with exit code $code"
-    }
-  } -ArgumentList @($VenvLit)
+  elseif (-not $NoSystemDeps) {
+    Write-Host "  [OK] LibreOffice already installed." -ForegroundColor Green
+  }
 
-  Write-Host "  Installed models:"
-  & $VenvLit models list | ForEach-Object { Write-Host "    $_" }
+  if ($NeedImageMagick) {
+    Invoke-NativeStep -Label "Install ImageMagick via winget" `
+      -FilePath "winget" `
+      -Arguments @("install", "--id", "ImageMagick.ImageMagick", "-e", "--accept-source-agreements", "--accept-package-agreements") `
+      -AllowedExitCodes @(0, -1978335189)
+  }
+  elseif (-not $NoSystemDeps) {
+    Write-Host "  [OK] ImageMagick already installed." -ForegroundColor Green
+  }
+}
+else {
+  Write-Host "  [OK] Required dependencies are already installed." -ForegroundColor Green
+}
 
-  Write-Step "Writing local MCP server script"
-  $ServerCode = @'
+if (-not $BasePython) {
+  throw "Python executable could not be found after dependency check. Restart PowerShell and try again."
+}
+Write-Host "  [OK] Using Python: $BasePython" -ForegroundColor Green
+
+Write-Step "Setting up virtual environment and installing LiteParse + MCP"
+if (-not (Test-Path $VenvPython)) {
+  Invoke-NativeStep -Label "Create Python virtual environment" `
+    -FilePath $BasePython `
+    -Arguments @("-m", "venv", $VenvDir)
+}
+else {
+  Write-Host "  [OK] Virtual environment already exists: $VenvDir" -ForegroundColor Green
+}
+
+Invoke-NativeStep -Label "Upgrade pip" `
+  -FilePath $VenvPython `
+  -Arguments @("-m", "pip", "install", "--upgrade", "pip")
+
+Invoke-NativeStep -Label "Install liteparse and mcp" `
+  -FilePath $VenvPython `
+  -Arguments @("-m", "pip", "install", "liteparse", "mcp")
+
+Write-Step "Downloading OCRia-nano-1 model weights (~60-75 MB)"
+if (-not (Test-Path $VenvLit)) {
+  throw "lit.exe was not found at '$VenvLit'. Check the pip install output above for liteparse."
+}
+
+Invoke-NativeStep -Label "Pull ocria-nano model" `
+  -FilePath $VenvLit `
+  -Arguments @("models", "pull", "ocria-nano")
+
+Invoke-NativeStep -Label "List installed lit models" `
+  -FilePath $VenvLit `
+  -Arguments @("models", "list")
+
+Write-Step "Writing local MCP server script"
+$ServerCode = @'
 import os
 from pathlib import Path
 from liteparse import LiteParse
@@ -270,19 +293,14 @@ def parse_document(
 if __name__ == "__main__":
     mcp.run(transport="stdio")
 '@
-  Set-Content -Path $ServerFile -Value $ServerCode -Encoding UTF8
-  Write-Host "  [OK] Wrote $ServerFile" -ForegroundColor Green
 
-  Write-Host ""
-  Write-Host "=== Setup Complete ===" -ForegroundColor Cyan
-  Write-Host "MCP Command:"
-  Write-Host "  `"$VenvPython`" `"$ServerFile`""
-  Write-Host ""
-  Write-Host "Optional env var in MCP config to change allowed folder:"
-  Write-Host "  DOC_PARSER_ROOT=`"C:\path\to\allowed\folder`""
-}
-catch {
-  Write-Host ""
-  Write-Host "  [ERROR] $($_.Exception.Message)" -ForegroundColor Red
-  exit 1
-}
+Set-Content -Path $ServerFile -Value $ServerCode -Encoding UTF8
+Write-Host "  [OK] Wrote $ServerFile" -ForegroundColor Green
+
+Write-Host ""
+Write-Host "=== Setup Complete ===" -ForegroundColor Cyan
+Write-Host "MCP Command:"
+Write-Host "  `"$VenvPython`" `"$ServerFile`""
+Write-Host ""
+Write-Host "Optional env var in MCP config to change allowed folder:"
+Write-Host "  DOC_PARSER_ROOT=`"C:\path\to\allowed\folder`""
