@@ -30,9 +30,12 @@ function Invoke-WithHeartbeat([string]$Label, [scriptblock]$Action, [object[]]$A
       Write-Host "  ... $Label (${elapsed}s elapsed)" -ForegroundColor DarkGray
     }
 
-    $output = Receive-Job -Job $job -Wait
+    $output = Receive-Job -Job $job -Wait -ErrorAction SilentlyContinue
+    $reason = $job.ChildJobs[0].JobStateInfo.Reason
+
     if ($job.State -eq "Failed") {
-      throw "Failed during: $Label"
+      $detail = if ($reason) { $reason.Message } else { "Unknown background job error" }
+      throw "Failed during '$Label': $detail"
     }
 
     if ($output) {
@@ -48,8 +51,22 @@ function Invoke-WithHeartbeat([string]$Label, [scriptblock]$Action, [object[]]$A
   }
 }
 
+function Install-WingetPackage([string]$PackageId, [string]$FriendlyName) {
+  Write-Host "  Running winget for $FriendlyName ($PackageId)..."
+  Invoke-WithHeartbeat "winget install: $FriendlyName" {
+    param($id)
+    $wingetOut = & winget install --id $id -e --accept-source-agreements --accept-package-agreements 2>&1
+    $code = $LASTEXITCODE
+    $wingetOut | ForEach-Object { Write-Output $_ }
+
+    # 0 = success; -1978335189 (0x8A15002B) = no update / already installed
+    if ($code -ne 0 -and $code -ne -1978335189) {
+      throw "winget exited with code $code for $id"
+    }
+  } -ArgumentList @($PackageId)
+}
+
 function Find-PythonExecutable {
-  # 1. Try Windows py launcher first
   if (Get-Command py -ErrorAction SilentlyContinue) {
     $pyPath = & py -3 -c "import sys; print(sys.executable)" 2>$null
     if ($pyPath -and (Test-Path $pyPath.Trim())) {
@@ -57,15 +74,13 @@ function Find-PythonExecutable {
     }
   }
 
-  # 2. Check python on PATH (ignoring Windows Store alias)
   $cmd = Get-Command python -ErrorAction SilentlyContinue
   if ($cmd -and $cmd.Source -notlike "*\WindowsApps\python.exe" -and (Test-Path $cmd.Source)) {
     return $cmd.Source
   }
 
-  # 3. Scan common standard install directories
   $searchRoots = @(
-    $env:LOCALAPPDATA + "\Programs\Python",
+    (Join-Path $env:LOCALAPPDATA "Programs\Python"),
     "C:\"
   )
   foreach ($root in $searchRoots) {
@@ -91,7 +106,14 @@ function Test-LibreOfficeInstalled {
 }
 
 function Test-ImageMagickInstalled {
-  return [bool](Get-Command magick -ErrorAction SilentlyContinue)
+  if (Get-Command magick -ErrorAction SilentlyContinue) { return $true }
+  $imDirs = Get-ChildItem "C:\Program Files" -Filter "ImageMagick*" -ErrorAction SilentlyContinue
+  foreach ($dir in $imDirs) {
+    if (Test-Path (Join-Path $dir.FullName "magick.exe")) {
+      return $true
+    }
+  }
+  return $false
 }
 
 try {
@@ -108,26 +130,26 @@ try {
     }
 
     if (-not $BasePython) {
-      Invoke-WithHeartbeat "Installing Python 3.12 via winget" {
-        winget install --id Python.Python.3.12 -e --accept-source-agreements --accept-package-agreements
-        if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne -1978335189) { throw "winget exited with $LASTEXITCODE" }
-      }
+      Install-WingetPackage -PackageId "Python.Python.3.12" -FriendlyName "Python 3.12"
       $BasePython = Find-PythonExecutable
+    }
+    else {
+      Write-Host "  [OK] Python already found: $BasePython" -ForegroundColor Green
     }
 
     if ($NeedLibreOffice) {
-      Write-Host "  LibreOffice is ~300 MB and may take a few minutes to download and install..."
-      Invoke-WithHeartbeat "Installing LibreOffice via winget" {
-        winget install --id TheDocumentFoundation.LibreOffice -e --accept-source-agreements --accept-package-agreements
-        if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne -1978335189) { throw "winget exited with $LASTEXITCODE" }
-      }
+      Write-Host "  LibreOffice is ~300 MB and may take a few minutes..."
+      Install-WingetPackage -PackageId "TheDocumentFoundation.LibreOffice" -FriendlyName "LibreOffice"
+    }
+    elseif (-not $NoSystemDeps) {
+      Write-Host "  [OK] LibreOffice already installed." -ForegroundColor Green
     }
 
     if ($NeedImageMagick) {
-      Invoke-WithHeartbeat "Installing ImageMagick via winget" {
-        winget install --id ImageMagick.ImageMagick -e --accept-source-agreements --accept-package-agreements
-        if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne -1978335189) { throw "winget exited with $LASTEXITCODE" }
-      }
+      Install-WingetPackage -PackageId "ImageMagick.ImageMagick" -FriendlyName "ImageMagick"
+    }
+    elseif (-not $NoSystemDeps) {
+      Write-Host "  [OK] ImageMagick already installed." -ForegroundColor Green
     }
   }
   else {
@@ -135,7 +157,7 @@ try {
   }
 
   if (-not $BasePython) {
-    throw "Could not locate Python after installation. Restart your terminal and re-run."
+    throw "Could not locate Python after installation. Restart PowerShell and re-run."
   }
   Write-Host "  Using Python: $BasePython"
 
@@ -145,15 +167,26 @@ try {
   }
   Invoke-WithHeartbeat "Upgrading pip and installing liteparse + mcp" {
     param($py)
-    & $py -m pip install --quiet --upgrade pip liteparse mcp
-    if ($LASTEXITCODE -ne 0) { throw "pip install failed with exit code $LASTEXITCODE" }
+    $pipOut = & $py -m pip install --upgrade pip liteparse mcp 2>&1
+    $code = $LASTEXITCODE
+    $pipOut | ForEach-Object { Write-Output $_ }
+    if ($code -ne 0) {
+      throw "pip install failed with exit code $code"
+    }
   } -ArgumentList @($VenvPython)
 
   Write-Step "Downloading OCRia-nano-1 model weights (~60-75 MB)"
+  if (-not (Test-Path $VenvLit)) {
+    throw "lit executable not found at $VenvLit after installing liteparse."
+  }
   Invoke-WithHeartbeat "Pulling ocria-nano model" {
     param($litExe)
-    & $litExe models pull ocria-nano
-    if ($LASTEXITCODE -ne 0) { throw "lit models pull failed with exit code $LASTEXITCODE" }
+    $litOut = & $litExe models pull ocria-nano 2>&1
+    $code = $LASTEXITCODE
+    $litOut | ForEach-Object { Write-Output $_ }
+    if ($code -ne 0) {
+      throw "lit models pull failed with exit code $code"
+    }
   } -ArgumentList @($VenvLit)
 
   Write-Host "  Installed models:"
