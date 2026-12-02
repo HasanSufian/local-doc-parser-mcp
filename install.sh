@@ -1,72 +1,126 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -uo pipefail
 
 APP_DIR="${HOME}/.local/share/doc-parser-mcp"
 VENV_DIR="${APP_DIR}/.venv"
+VENV_PY="${VENV_DIR}/bin/python"
+VENV_PIP="${VENV_DIR}/bin/pip"
+VENV_LIT="${VENV_DIR}/bin/lit"
 SERVER_FILE="${APP_DIR}/doc_parser_mcp.py"
 
 SKIP_SYSTEM_DEPS=0
 for arg in "$@"; do
   case "$arg" in
     --no-system-deps) SKIP_SYSTEM_DEPS=1 ;;
-    *) echo "Unknown option: $arg" >&2; exit 1 ;;
+    *)
+      echo "[ERROR] Unknown option: $arg" >&2
+      echo "Usage: install.sh [--no-system-deps]" >&2
+      exit 1
+      ;;
   esac
 done
 
 TOTAL_STEPS=4
 STEP=0
+CURRENT_ACTION="Initialization"
 BG_PID=""
+TMP_LOG=""
 
-cleanup() {
+cleanup_bg() {
   if [ -n "$BG_PID" ] && kill -0 "$BG_PID" 2>/dev/null; then
     kill "$BG_PID" 2>/dev/null || true
+    wait "$BG_PID" 2>/dev/null || true
+  fi
+  BG_PID=""
+  if [ -n "$TMP_LOG" ] && [ -f "$TMP_LOG" ]; then
+    rm -f "$TMP_LOG"
+  fi
+  TMP_LOG=""
+}
+
+on_exit() {
+  local code=$?
+  cleanup_bg
+  if [ "$code" -ne 0 ]; then
+    echo "" >&2
+    echo "==========================================" >&2
+    echo "  INSTALL FAILED at Step $STEP/$TOTAL_STEPS ($CURRENT_ACTION)" >&2
+    echo "  Exit code : $code" >&2
+    echo "==========================================" >&2
   fi
 }
-trap cleanup EXIT INT TERM
+
+on_signal() {
+  echo "" >&2
+  echo "[INTERRUPTED] Installation stopped by user." >&2
+  cleanup_bg
+  exit 130
+}
+
+trap on_exit EXIT
+trap on_signal INT TERM
+
+fail_step() {
+  local msg="$1"
+  local code="${2:-1}"
+  echo "" >&2
+  echo "  [ERROR] $msg" >&2
+  exit "$code"
+}
 
 step() {
   STEP=$((STEP + 1))
+  CURRENT_ACTION="$1"
   printf "\n[%d/%d] %s\n" "$STEP" "$TOTAL_STEPS" "$1"
 }
 
-run_with_heartbeat() {
+run_step_cmd() {
   local label="$1"
   shift
+  CURRENT_ACTION="$label"
 
-  "$@" &
+  echo "  -> Running: $label"
+  echo "     Command: $*"
+
+  TMP_LOG="$(mktemp)"
+  "$@" >"$TMP_LOG" 2>&1 &
   BG_PID=$!
 
   local elapsed=0
   while kill -0 "$BG_PID" 2>/dev/null; do
     sleep 5
     elapsed=$((elapsed + 5))
-    printf "  ... %s (%ds elapsed)\n" "$label" "$elapsed"
+    printf "     ... %s (%ds elapsed)\n" "$label" "$elapsed"
   done
 
+  set +e
   wait "$BG_PID"
   local status=$?
+  set -e
   BG_PID=""
-  if [ "$status" -ne 0 ]; then
-    return "$status"
+
+  if [ -s "$TMP_LOG" ]; then
+    sed 's/^/     /' "$TMP_LOG"
   fi
+  rm -f "$TMP_LOG"
+  TMP_LOG=""
+
+  if [ "$status" -ne 0 ]; then
+    fail_step "'$label' failed with exit code $status." "$status"
+  fi
+
   echo "  [OK] $label"
 }
 
-on_error() {
-  echo ""
-  echo "  [ERROR] Installation failed. Check the output above for details." >&2
-}
-trap on_error ERR
-
-mkdir -p "$APP_DIR"
+mkdir -p "$APP_DIR" || fail_step "Could not create app directory: $APP_DIR" $?
 
 step "Checking system dependencies (Python, LibreOffice, ImageMagick)"
 OS="$(uname -s)"
+
 if [ "$SKIP_SYSTEM_DEPS" -eq 1 ]; then
   echo "  [SKIP] --no-system-deps passed; skipping LibreOffice and ImageMagick."
   if ! command -v python3 >/dev/null 2>&1; then
-    echo "  [ERROR] python3 is required on PATH." >&2
-    exit 1
+    fail_step "python3 is required on PATH when --no-system-deps is used." 1
   fi
 elif [ "$OS" = "Linux" ]; then
   HAS_LO=0
@@ -77,48 +131,57 @@ elif [ "$OS" = "Linux" ]; then
   if [ "$HAS_LO" -eq 1 ] && [ "$HAS_IM" -eq 1 ] && command -v python3 >/dev/null 2>&1; then
     echo "  [OK] Python, LibreOffice, and ImageMagick are already installed."
   else
-    echo "  Installing missing system packages (LibreOffice may take a few minutes)..."
+    echo "  Note: Installing system packages (LibreOffice can take a few minutes)..."
     if command -v apt-get >/dev/null 2>&1; then
-      run_with_heartbeat "Updating apt package index" sudo apt-get update -y
-      run_with_heartbeat "Installing Python, LibreOffice, and ImageMagick" sudo apt-get install -y python3 python3-pip python3-venv libreoffice imagemagick
+      run_step_cmd "Update apt package index" sudo apt-get update -y
+      run_step_cmd "Install Python, LibreOffice, and ImageMagick" sudo apt-get install -y python3 python3-pip python3-venv libreoffice imagemagick
     elif command -v dnf >/dev/null 2>&1; then
-      run_with_heartbeat "Installing Python, LibreOffice, and ImageMagick" sudo dnf install -y python3 python3-pip libreoffice ImageMagick
+      run_step_cmd "Install Python, LibreOffice, and ImageMagick" sudo dnf install -y python3 python3-pip libreoffice ImageMagick
     elif command -v pacman >/dev/null 2>&1; then
-      run_with_heartbeat "Installing Python, LibreOffice, and ImageMagick" sudo pacman -Sy --noconfirm python python-pip libreoffice-fresh imagemagick
+      run_step_cmd "Install Python, LibreOffice, and ImageMagick" sudo pacman -Sy --noconfirm python python-pip libreoffice-fresh imagemagick
     else
-      echo "  [ERROR] Unsupported Linux package manager. Install Python 3.10+, LibreOffice, and ImageMagick manually, or re-run with --no-system-deps." >&2
-      exit 1
+      fail_step "Unsupported Linux package manager. Install Python 3.10+, LibreOffice, and ImageMagick manually, or re-run with --no-system-deps." 1
     fi
   fi
 elif [ "$OS" = "Darwin" ]; then
   if ! command -v brew >/dev/null 2>&1; then
-    echo "  [ERROR] Homebrew is required on macOS (https://brew.sh), or re-run with --no-system-deps." >&2
-    exit 1
+    fail_step "Homebrew is required on macOS (https://brew.sh), or re-run with --no-system-deps." 1
   fi
   if command -v libreoffice >/dev/null 2>&1 && command -v magick >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
     echo "  [OK] Python, LibreOffice, and ImageMagick are already installed."
   else
-    echo "  Installing packages via Homebrew (this may take a few minutes)..."
-    run_with_heartbeat "Installing Python, LibreOffice, and ImageMagick" brew install python libreoffice imagemagick
+    echo "  Note: Installing packages via Homebrew (this may take a few minutes)..."
+    run_step_cmd "Install Python, LibreOffice, and ImageMagick via Homebrew" brew install python libreoffice imagemagick
   fi
 else
-  echo "  [ERROR] Unsupported OS: $OS" >&2
-  exit 1
+  fail_step "Unsupported operating system: $OS" 1
 fi
+
+if ! command -v python3 >/dev/null 2>&1; then
+  fail_step "python3 was not found on PATH after dependency check." 1
+fi
+echo "  [OK] Using Python: $(command -v python3)"
 
 step "Setting up virtual environment and installing LiteParse + MCP"
-if [ ! -x "$VENV_DIR/bin/python" ]; then
-  python3 -m venv "$VENV_DIR"
+if [ ! -x "$VENV_PY" ]; then
+  run_step_cmd "Create Python virtual environment" python3 -m venv "$VENV_DIR"
+else
+  echo "  [OK] Virtual environment already exists: $VENV_DIR"
 fi
-run_with_heartbeat "Upgrading pip and installing liteparse + mcp" "$VENV_DIR/bin/pip" install --quiet --upgrade pip liteparse mcp
+
+run_step_cmd "Upgrade pip" "$VENV_PY" -m pip install --upgrade pip
+run_step_cmd "Install liteparse and mcp" "$VENV_PIP" install liteparse mcp
 
 step "Downloading OCRia-nano-1 model weights (~60-75 MB)"
-run_with_heartbeat "Pulling ocria-nano model" "$VENV_DIR/bin/lit" models pull ocria-nano
-echo "  Installed models:"
-"$VENV_DIR/bin/lit" models list | sed 's/^/    /'
+if [ ! -x "$VENV_LIT" ]; then
+  fail_step "lit binary was not found at '$VENV_LIT' after installing liteparse." 1
+fi
+
+run_step_cmd "Pull ocria-nano model" "$VENV_LIT" models pull ocria-nano
+run_step_cmd "List installed lit models" "$VENV_LIT" models list
 
 step "Writing local MCP server script"
-cat <<'EOF' > "$SERVER_FILE"
+cat <<'EOF' > "$SERVER_FILE" || fail_step "Failed to write $SERVER_FILE" $?
 import os
 from pathlib import Path
 from liteparse import LiteParse
@@ -195,11 +258,12 @@ def parse_document(
 if __name__ == "__main__":
     mcp.run(transport="stdio")
 EOF
+
 echo "  [OK] Wrote $SERVER_FILE"
 
 printf "\n=== Setup Complete ===\n"
 echo "MCP Command:"
-echo "  \"$VENV_DIR/bin/python\" \"$SERVER_FILE\""
+echo "  \"$VENV_PY\" \"$SERVER_FILE\""
 echo ""
 echo "Optional env var in MCP config to change allowed folder:"
 echo "  DOC_PARSER_ROOT=\"/path/to/allowed/folder\""
