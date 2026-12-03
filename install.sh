@@ -181,7 +181,7 @@ else
 fi
 
 run_step_cmd "Upgrade pip" "$VENV_PY" -m pip install --upgrade pip
-run_step_cmd "Install liteparse and mcp" "$VENV_PIP" install liteparse mcp
+run_step_cmd "Install liteparse and mcp" "$VENV_PIP" install liteparse 'mcp<2'
 
 step "Downloading OCRia-nano-1 model weights (~60-75 MB)"
 if [ ! -x "$VENV_LIT" ]; then
@@ -194,9 +194,14 @@ run_step_cmd "List installed lit models" "$VENV_LIT" models list
 step "Writing local MCP server script"
 cat <<'EOF' > "$SERVER_FILE" || fail_step "Failed to write $SERVER_FILE" $?
 import os
+import sys
 from pathlib import Path
 from liteparse import LiteParse
 from mcp.server.fastmcp import FastMCP
+
+# Ensure line-buffered stdout for proper JSON-RPC over stdio
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(line_buffering=True)
 
 mcp = FastMCP("local-doc-parser")
 

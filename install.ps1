@@ -200,7 +200,7 @@ Invoke-NativeStep -Label "Upgrade pip" `
 
 Invoke-NativeStep -Label "Install liteparse and mcp" `
   -FilePath $VenvPython `
-  -Arguments @("-m", "pip", "install", "liteparse", "mcp")
+  -Arguments @("-m", "pip", "install", "liteparse", "mcp<2")
 
 Write-Step "Downloading OCRia-nano-1 model weights (~60-75 MB)"
 if (-not (Test-Path $VenvLit)) {
@@ -218,9 +218,14 @@ Invoke-NativeStep -Label "List installed lit models" `
 Write-Step "Writing local MCP server script"
 $ServerCode = @'
 import os
+import sys
 from pathlib import Path
 from liteparse import LiteParse
 from mcp.server.fastmcp import FastMCP
+
+# Ensure line-buffered stdout for proper JSON-RPC over stdio
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(line_buffering=True)
 
 mcp = FastMCP("local-doc-parser")
 
