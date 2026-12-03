@@ -13,12 +13,9 @@ $ServerFile = Join-Path $AppDir "doc_parser_mcp.py"
 $TotalSteps = 4
 $CurrentStep = 0
 $CurrentAction = "Initialization"
-$ActiveProc = $null
 
+# Catch ANY terminating error anywhere in the script and print full details
 trap {
-  if ($ActiveProc -and (-not $ActiveProc.HasExited)) {
-    Stop-Process -Id $ActiveProc.Id -Force -ErrorAction SilentlyContinue
-  }
   Write-Host ""
   Write-Host "==========================================" -ForegroundColor Red
   Write-Host "  INSTALL FAILED at Step $CurrentStep/$TotalSteps ($CurrentAction)" -ForegroundColor Red
@@ -38,7 +35,7 @@ function Write-Step([string]$Message) {
   Write-Host "[$script:CurrentStep/$TotalSteps] $Message" -ForegroundColor Cyan
 }
 
-function Invoke-WithSpinner {
+function Invoke-NativeStep {
   param(
     [Parameter(Mandatory = $true)][string]$Label,
     [Parameter(Mandatory = $true)][string]$FilePath,
@@ -50,65 +47,28 @@ function Invoke-WithSpinner {
   Write-Host "  -> Running: $Label" -ForegroundColor Gray
   Write-Host "     Command: $FilePath $($Arguments -join ' ')" -ForegroundColor DarkGray
 
-  $outFile = [System.IO.Path]::GetTempFileName()
-  $errFile = [System.IO.Path]::GetTempFileName()
-  $frames = @('|', '/', '-', '\')
-  $frameIdx = 0
-  $sw = [System.Diagnostics.Stopwatch]::StartNew()
-  $proc = $null
-
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
   try {
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-      $proc = Start-Process -FilePath $FilePath `
-        -ArgumentList $Arguments `
-        -NoNewWindow `
-        -PassThru `
-        -RedirectStandardOutput $outFile `
-        -RedirectStandardError $errFile
-      $script:ActiveProc = $proc
-    }
-    finally {
-      $ErrorActionPreference = $prevEap
-    }
-
-    while (-not $proc.HasExited) {
-      $secs = [int]$sw.Elapsed.TotalSeconds
-      $spin = $frames[$frameIdx % $frames.Length]
-      Write-Host -NoNewline "`r     [$spin] $Label (${secs}s)   " -ForegroundColor Cyan
-      $frameIdx++
-      Start-Sleep -Milliseconds 200
-    }
-
-    $sw.Stop()
-    Write-Host -NoNewline "`r                                                                                `r"
-
-    if (Test-Path $outFile) {
-      Get-Content -Path $outFile | ForEach-Object { Write-Host "     $_" }
-    }
-    if (Test-Path $errFile) {
-      Get-Content -Path $errFile | ForEach-Object {
-        if ($_ -and $_.Trim() -ne "") {
-          Write-Host "     [stderr] $_" -ForegroundColor Yellow
-        }
+    & $FilePath @Arguments 2>&1 | ForEach-Object {
+      if ($_ -is [System.Management.Automation.ErrorRecord]) {
+        Write-Host "     [stderr] $($_.ToString())" -ForegroundColor Yellow
+      }
+      else {
+        Write-Host "     $_"
       }
     }
-
-    $code = $proc.ExitCode
-    if ($AllowedExitCodes -notcontains $code) {
-      throw "'$Label' failed with exit code $code."
-    }
-
-    Write-Host "  [OK] $Label (exit code: $code, $([int]$sw.Elapsed.TotalSeconds)s)" -ForegroundColor Green
+    $code = $LASTEXITCODE
   }
   finally {
-    $script:ActiveProc = $null
-    if ($proc -and (-not $proc.HasExited)) {
-      Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-    }
-    Remove-Item -Path $outFile, $errFile -Force -ErrorAction SilentlyContinue
+    $ErrorActionPreference = $prevEap
   }
+
+  if ($AllowedExitCodes -notcontains $code) {
+    throw "'$Label' failed with exit code $code."
+  }
+
+  Write-Host "  [OK] $Label (exit code: $code)" -ForegroundColor Green
 }
 
 function Find-PythonExecutable {
@@ -184,7 +144,7 @@ if ((-not $BasePython) -or $NeedLibreOffice -or $NeedImageMagick) {
   }
 
   if (-not $BasePython) {
-    Invoke-WithSpinner -Label "Install Python 3.12 via winget" `
+    Invoke-NativeStep -Label "Install Python 3.12 via winget" `
       -FilePath "winget" `
       -Arguments @("install", "--id", "Python.Python.3.12", "-e", "--accept-source-agreements", "--accept-package-agreements") `
       -AllowedExitCodes @(0, -1978335189)
@@ -196,7 +156,7 @@ if ((-not $BasePython) -or $NeedLibreOffice -or $NeedImageMagick) {
 
   if ($NeedLibreOffice) {
     Write-Host "  Note: LibreOffice is ~300 MB and may take a few minutes to download..." -ForegroundColor Yellow
-    Invoke-WithSpinner -Label "Install LibreOffice via winget" `
+    Invoke-NativeStep -Label "Install LibreOffice via winget" `
       -FilePath "winget" `
       -Arguments @("install", "--id", "TheDocumentFoundation.LibreOffice", "-e", "--accept-source-agreements", "--accept-package-agreements") `
       -AllowedExitCodes @(0, -1978335189)
@@ -206,7 +166,7 @@ if ((-not $BasePython) -or $NeedLibreOffice -or $NeedImageMagick) {
   }
 
   if ($NeedImageMagick) {
-    Invoke-WithSpinner -Label "Install ImageMagick via winget" `
+    Invoke-NativeStep -Label "Install ImageMagick via winget" `
       -FilePath "winget" `
       -Arguments @("install", "--id", "ImageMagick.ImageMagick", "-e", "--accept-source-agreements", "--accept-package-agreements") `
       -AllowedExitCodes @(0, -1978335189)
@@ -226,7 +186,7 @@ Write-Host "  [OK] Using Python: $BasePython" -ForegroundColor Green
 
 Write-Step "Setting up virtual environment and installing LiteParse + MCP"
 if (-not (Test-Path $VenvPython)) {
-  Invoke-WithSpinner -Label "Create Python virtual environment" `
+  Invoke-NativeStep -Label "Create Python virtual environment" `
     -FilePath $BasePython `
     -Arguments @("-m", "venv", $VenvDir)
 }
@@ -234,11 +194,11 @@ else {
   Write-Host "  [OK] Virtual environment already exists: $VenvDir" -ForegroundColor Green
 }
 
-Invoke-WithSpinner -Label "Upgrade pip" `
+Invoke-NativeStep -Label "Upgrade pip" `
   -FilePath $VenvPython `
   -Arguments @("-m", "pip", "install", "--upgrade", "pip")
 
-Invoke-WithSpinner -Label "Install liteparse and mcp" `
+Invoke-NativeStep -Label "Install liteparse and mcp" `
   -FilePath $VenvPython `
   -Arguments @("-m", "pip", "install", "liteparse", "mcp")
 
@@ -247,11 +207,11 @@ if (-not (Test-Path $VenvLit)) {
   throw "lit.exe was not found at '$VenvLit'. Check the pip install output above for liteparse."
 }
 
-Invoke-WithSpinner -Label "Pull ocria-nano model" `
+Invoke-NativeStep -Label "Pull ocria-nano model" `
   -FilePath $VenvLit `
   -Arguments @("models", "pull", "ocria-nano")
 
-Invoke-WithSpinner -Label "List installed lit models" `
+Invoke-NativeStep -Label "List installed lit models" `
   -FilePath $VenvLit `
   -Arguments @("models", "list")
 
