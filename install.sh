@@ -86,12 +86,23 @@ run_step_cmd() {
   "$@" >"$TMP_LOG" 2>&1 &
   BG_PID=$!
 
+  local frames='|/-\\'
+  local idx=0
   local elapsed=0
+  local ticks=0
+
   while kill -0 "$BG_PID" 2>/dev/null; do
-    sleep 5
-    elapsed=$((elapsed + 5))
-    printf "     ... %s (%ds elapsed)\n" "$label" "$elapsed"
+    local ch="${frames:$idx:1}"
+    printf "\r     [%c] %s (%ds)..." "$ch" "$label" "$elapsed"
+    idx=$(( (idx + 1) % ${#frames} ))
+    sleep 0.25
+    ticks=$((ticks + 1))
+    if [ $((ticks % 4)) -eq 0 ]; then
+      elapsed=$((elapsed + 1))
+    fi
   done
+
+  printf "\r%80s\r" ""
 
   set +e
   wait "$BG_PID"
@@ -109,7 +120,7 @@ run_step_cmd() {
     fail_step "'$label' failed with exit code $status." "$status"
   fi
 
-  echo "  [OK] $label"
+  echo "  [OK] $label (${elapsed}s)"
 }
 
 mkdir -p "$APP_DIR" || fail_step "Could not create app directory: $APP_DIR" $?
